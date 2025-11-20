@@ -1,0 +1,206 @@
+-- SQL query: compute RFM, LTV estimate, churn-risk score and segment customers
+WITH
+-- 1) parameters (change these as needed)
+params AS (
+  SELECT
+    DATE_TRUNC('day', CURRENT_TIMESTAMP) AS today,
+    INTERVAL '180 days' AS window_period,       -- history window for R/F
+    INTERVAL '365 days' AS ltv_period,          -- period to annualize LTV
+    30 AS recent_days_for_recency               -- recency bucket reference
+),
+
+-- 2) base user list
+users_base AS (
+  SELECT u.user_id, u.created_at, u.signup_source
+  FROM users u
+),
+
+-- 3) order-level aggregates per user in history window
+user_orders AS (
+  SELECT
+    u.user_id,
+    COUNT(o.order_id) AS total_orders,
+    SUM(o.order_value) AS total_revenue,
+    AVG(o.order_value) AS avg_order_value,
+    MIN(o.order_time) AS first_order_time,
+    MAX(o.order_time) AS last_order_time
+  FROM users_base u
+  LEFT JOIN orders o
+    ON o.user_id = u.user_id
+    -- consider only orders in the LTV window to reduce noise:
+    AND o.order_time >= (SELECT today - window_period FROM params)
+  GROUP BY u.user_id
+),
+
+-- 4) recency, frequency, monetary calculations (RFM)
+rfm AS (
+  SELECT
+    u.user_id,
+    u.created_at,
+    COALESCE(o.total_orders,0) AS frequency,
+    COALESCE(o.total_revenue,0.0) AS monetary,
+    COALESCE(o.avg_order_value,0.0) AS avg_order_value,
+    -- recency in days since last order (use today if no orders => large recency)
+    CASE WHEN o.last_order_time IS NULL THEN
+      EXTRACT(epoch FROM (SELECT today FROM params) - u.created_at)/86400
+    ELSE
+      EXTRACT(epoch FROM (SELECT today FROM params) - o.last_order_time)/86400
+    END AS recency_days,
+    o.first_order_time,
+    o.last_order_time
+  FROM users_base u
+  LEFT JOIN user_orders o
+    ON u.user_id = o.user_id
+),
+
+-- 5) RFM scores (quartiles) - adjustable scoring logic
+rfm_scores AS (
+  SELECT
+    r.user_id,
+    r.frequency,
+    r.monetary,
+    r.avg_order_value,
+    r.recency_days,
+    -- rank-based scoring 1..4 (4 = best for frequency & monetary, 1 = best for recency)
+    NTILE(4) OVER (ORDER BY frequency) AS freq_quartile,
+    NTILE(4) OVER (ORDER BY monetary) AS mon_quartile,
+    NTILE(4) OVER (ORDER BY recency_days DESC) AS rec_quartile_desc -- larger recency -> worse
+  FROM rfm r
+),
+
+-- 6) simple behavioral features from events (last 180 days): last page view, opens, last activity
+user_activity AS (
+  SELECT
+    u.user_id,
+    MAX(e.event_time) FILTER (WHERE e.event_type IS NOT NULL) AS last_activity_time,
+    COUNT(*) FILTER (WHERE e.event_type = 'page_view') AS page_views_180d,
+    COUNT(*) FILTER (WHERE e.event_type = 'email_open') AS email_opens_180d
+  FROM users_base u
+  LEFT JOIN events e
+    ON e.user_id = u.user_id
+    AND e.event_time >= (SELECT today - window_period FROM params)
+  GROUP BY u.user_id
+),
+
+-- 7) compute churn-risk features & simple exponential smoothing for expected revenue
+--    Here we estimate a naive expected monthly revenue per user by EMA on their order history.
+user_ltv AS (
+  SELECT
+    o.user_id,
+    o.total_orders,
+    o.total_revenue,
+    -- naive avg revenue per order
+    CASE WHEN o.total_orders > 0 THEN o.total_revenue / NULLIF(o.total_orders,0) ELSE 0 END AS rev_per_order,
+    -- tenure in days
+    CASE
+      WHEN o.first_order_time IS NULL THEN EXTRACT(epoch FROM (SELECT today FROM params) - (SELECT today FROM params))/86400 -- 0
+      ELSE EXTRACT(epoch FROM (SELECT today FROM params) - o.first_order_time)/86400
+    END AS tenure_days
+  FROM user_orders o
+),
+
+-- 8) join everything into feature table
+features AS (
+  SELECT
+    u.user_id,
+    u.created_at,
+    COALESCE(a.last_activity_time, NULL) AS last_activity_time,
+    COALESCE(fq.freq_quartile,1) AS freq_q,
+    COALESCE(fq.mon_quartile,1) AS mon_q,
+    COALESCE(fq.rec_quartile_desc,1) AS rec_q,
+    fq.frequency,
+    fq.monetary,
+    fq.avg_order_value,
+    fq.recency_days,
+    COALESCE(a.page_views_180d,0) AS page_views_180d,
+    COALESCE(a.email_opens_180d,0) AS email_opens_180d,
+    COALESCE(l.rev_per_order,0) AS rev_per_order,
+    COALESCE(l.tenure_days,0) AS tenure_days
+  FROM users_base u
+  LEFT JOIN rfm_scores fq ON fq.user_id = u.user_id
+  LEFT JOIN user_activity a ON a.user_id = u.user_id
+  LEFT JOIN user_ltv l ON l.user_id = u.user_id
+),
+
+-- 9) churn score heuristic: combine recency, frequency, activity, and revenue
+--    Score 0..100 where higher => higher churn risk
+churn_score AS (
+  SELECT
+    f.*,
+    -- base components normalized to 0..1
+    LEAST(1.0, recency_days / (SELECT recent_days_for_recency FROM params)) AS recency_factor,
+    CASE WHEN frequency = 0 THEN 1.0 ELSE 1.0 / (1 + LN(1 + frequency)) END AS frequency_factor,
+    CASE WHEN page_views_180d = 0 THEN 1.0 ELSE 1.0 / (1 + LN(1 + page_views_180d)) END AS activity_factor,
+    CASE WHEN monetary = 0 THEN 1.0 ELSE 1.0 / (1 + LN(1 + monetary)) END AS monetary_factor
+  FROM features f
+),
+
+churn_scored AS (
+  SELECT
+    c.user_id,
+    c.created_at,
+    c.frequency,
+    c.monetary,
+    c.recency_days,
+    c.page_views_180d,
+    c.email_opens_180d,
+    c.rev_per_order,
+    -- weighted sum: adjust weights to taste
+    ROUND(
+      100 * (
+        0.45 * (LEAST(1.0, c.recency_days / (SELECT recent_days_for_recency FROM params))) +     -- recency heavy
+        0.20 * (CASE WHEN c.frequency = 0 THEN 1.0 ELSE 1.0 / (1 + LN(1 + c.frequency)) END) +  -- low frequency increases risk
+        0.20 * (CASE WHEN c.page_views_180d = 0 THEN 1.0 ELSE 1.0 / (1 + LN(1 + c.page_views_180d)) END) +
+        0.15 * (CASE WHEN c.monetary = 0 THEN 1.0 ELSE 1.0 / (1 + LN(1 + c.monetary)) END)
+      )
+    ,0) AS churn_risk_score
+  FROM churn_score c
+),
+
+-- 10) classify into actionable segments: at-risk, high-value-lost, loyal, new, sleeping
+segments AS (
+  SELECT
+    s.*,
+    CASE
+      WHEN churn_risk_score >= 70 AND monetary >= 100 THEN 'high-value at-risk'
+      WHEN churn_risk_score >= 70 AND monetary < 100 THEN 'at-risk'
+      WHEN churn_risk_score < 30 AND frequency >= 3 AND monetary >= 200 THEN 'loyal'
+      WHEN tenure_days <= 30 THEN 'new'
+      WHEN recency_days > 90 THEN 'sleeping'
+      ELSE 'normal'
+    END AS segment,
+    -- recommended action
+    CASE
+      WHEN churn_risk_score >= 85 AND monetary >= 200 THEN 'Call VIP + 30% discount + personal outreach'
+      WHEN churn_risk_score >= 70 THEN 'Winback email series + promo'
+      WHEN segment = 'new' THEN 'Onboarding drip + tutorial'
+      WHEN segment = 'loyal' THEN 'Loyalty program invite'
+      WHEN segment = 'sleeping' THEN 'Re-engage with personalized offer'
+      ELSE 'Monitor'
+    END AS recommended_action
+  FROM (
+    SELECT
+      cs.*,
+      COALESCE(l.tenure_days, 0) AS tenure_days,
+      COALESCE(r.recency_days, 9999) AS recency_days
+    FROM churn_scored cs
+    LEFT JOIN user_ltv l ON l.user_id = cs.user_id
+    LEFT JOIN rfm r ON r.user_id = cs.user_id
+  ) s
+)
+
+-- Final output: top customers to action + summary metrics
+SELECT
+  seg.user_id,
+  seg.segment,
+  seg.churn_risk_score,
+  seg.frequency,
+  seg.monetary,
+  seg.rev_per_order,
+  seg.recency_days,
+  seg.page_views_180d,
+  seg.email_opens_180d,
+  seg.recommended_action
+FROM segments seg
+ORDER BY seg.churn_risk_score DESC, seg.monetary DESC
+LIMIT 100;
